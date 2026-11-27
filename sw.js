@@ -1,4 +1,4 @@
-const V='scanner-v1';
+const V='scanner-v2';
 const SHELL=['./','index.html','app.js','imaging.js','pdf.js','style.css','manifest.webmanifest'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(V).then(c=>c.addAll(SHELL)).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==V&&k!=='scanner-cdn').map(k=>caches.delete(k)))).then(()=>self.clients.claim()))});
