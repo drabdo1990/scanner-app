@@ -46,11 +46,11 @@ async function commitPage(page){
   const t=fitCanvas(c,260);page.thumb=await toBlob(t,'image/jpeg',0.7);
   await putPage(page);return page;
 }
-async function newPageFromBlob(blob,{filter='magic'}={}){
+async function newPageFromBlob(blob,{filter='magic',detect=true}={}){
   const b=await loadBitmap(blob);const full=fitCanvas(b,2600);
   const orig=await toBlob(full,'image/jpeg',0.92);
-  const det=detectDocument(full);
-  const page={id:uid(),orig,corners:det||[[0,0],[1,0],[1,1],[0,1]],detected:!!det,filter,rot:0,bright:0,contrast:0,ann:null,text:''};
+  const det=detect?detectDocument(full):null;
+  const page={id:uid(),orig,corners:det||[[0,0],[1,0],[1,1],[0,1]],detected:detect?!!det:true,filter,rot:0,bright:0,contrast:0,ann:null,text:''};
   return commitPage(page);
 }
 async function attachPage(doc,page){
@@ -99,23 +99,71 @@ async function home(){
   const empty=h('div',{class:'empty'},'No documents yet. Tap Scan to start.');
   search.oninput=()=>{q=search.value.toLowerCase();if(!list.isConnected&&scroll.contains(empty))empty.replaceWith(list);draw()};
   const scroll=h('div',{class:'scroll'},search,docs.length?list:empty);
-  const input=h('input',{type:'file',accept:'image/*',multiple:true,hidden:true,onchange:async e=>{const fs=[...e.target.files];if(fs.length)await importFiles(fs,null)}});
+  const input=h('input',{type:'file',accept:'image/*,application/pdf,.pdf',multiple:true,hidden:true,onchange:async e=>{const fs=[...e.target.files];e.target.value='';if(fs.length)await importFiles(fs,null)}});
   const v=h('div',{},
     h('div',{class:'bar'},h('h1',{},'Scanner'),h('button',{class:'btn',id:'installBtn',hidden:!installEvt,onclick:()=>installEvt&&installEvt.prompt()},'Install'),h('button',{class:'ib',title:'QR',onclick:qrView},'▦')),
     scroll,
     h('div',{class:'fabs'},
-      h('button',{class:'fab sm',onclick:()=>input.click()},'🖼 Import'),
+      h('button',{class:'fab sm',onclick:()=>input.click()},'📄 Import PDF / image'),
       h('button',{class:'fab sm',onclick:()=>camera(null,'id')},'🪪 ID card'),
       h('button',{class:'fab',onclick:()=>camera(null,'doc')},'📷 Scan')),input);
   view(v);if(docs.length)draw();
 }
+const isPdf=f=>f.type==='application/pdf'||/\.pdf$/i.test(f.name||'');
+let pdfLoading=null;
+function loadPdfJs(){
+  if(window.pdfjsLib)return Promise.resolve();
+  if(pdfLoading)return pdfLoading;
+  const base='https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/';
+  return pdfLoading=(async()=>{
+    try{
+      const get=async n=>{const r=await fetch(base+n);if(!r.ok)throw new Error('http '+r.status);return r.text()};
+      const [lib,worker]=await Promise.all([get('pdf.min.js'),get('pdf.worker.min.js')]);
+      await new Promise((res,rej)=>{const s=document.createElement('script');s.src=URL.createObjectURL(new Blob([lib],{type:'text/javascript'}));s.onload=res;s.onerror=()=>rej(new Error('load'));document.head.append(s)});
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([worker],{type:'text/javascript'}));
+    }catch(e){pdfLoading=null;throw new Error('offline')}
+  })();
+}
+async function openPdf(file){
+  await loadPdfJs();
+  const data=new Uint8Array(await file.arrayBuffer());
+  let password;
+  for(let tries=0;tries<4;tries++){
+    try{return await pdfjsLib.getDocument({data:data.slice(),password}).promise}
+    catch(e){
+      if(e&&e.name==='PasswordException'){const p=window.prompt(e.code===2?'Wrong password. Try again:':'This PDF is password protected. Enter the password:');if(p==null)throw new Error('cancelled');password=p}
+      else throw e;
+    }
+  }
+  throw new Error('password');
+}
+async function pdfPages(file,onp){
+  const pdf=await openPdf(file);const out=[];
+  for(let i=1;i<=pdf.numPages;i++){
+    onp&&onp(i,pdf.numPages);
+    const pg=await pdf.getPage(i);const v1=pg.getViewport({scale:1});
+    const sc=Math.min(4,2200/Math.max(v1.width,v1.height));const vp=pg.getViewport({scale:sc});
+    const c=makeCanvas(Math.round(vp.width),Math.round(vp.height));const x=c.getContext('2d');x.fillStyle='#fff';x.fillRect(0,0,c.width,c.height);
+    await pg.render({canvasContext:x,viewport:vp}).promise;
+    out.push(await toBlob(c,'image/jpeg',0.92));pg.cleanup();
+  }
+  pdf.destroy&&pdf.destroy();return out;
+}
 async function importFiles(files,doc){
   const v=$('.view.cur');busy(v,'Importing…');
+  let ok=true;
   try{
-    if(!doc)doc=await createDoc();
-    let n=0;for(const f of files){busy(v,`Processing ${++n}/${files.length}…`);await attachPage(doc,await newPageFromBlob(f))}
-  }catch(e){console.error(e);toast('Could not read that image')}
-  busy(v,'');docView(doc.id);
+    if(!doc){const pf=files.find(isPdf);doc=await createDoc(pf?pf.name.replace(/\.pdf$/i,''):undefined)}
+    let n=0;
+    for(const f of files){
+      n++;
+      if(isPdf(f)){
+        const blobs=await pdfPages(f,(i,t)=>busy(v,`File ${n}/${files.length}, PDF page ${i}/${t}…`));
+        let i=0;for(const b of blobs){busy(v,`File ${n}/${files.length}, saving page ${++i}/${blobs.length}…`);await attachPage(doc,await newPageFromBlob(b,{filter:'original',detect:false}))}
+      }else{busy(v,`Processing ${n}/${files.length}…`);await attachPage(doc,await newPageFromBlob(f))}
+    }
+  }catch(e){ok=false;console.error(e);toast(e.message==='offline'?'PDF engine needs internet the first time':e.message==='cancelled'||e.message==='password'?'PDF not opened':'Could not read that file',3500)}
+  busy(v,'');if(doc&&doc.pageIds.length)docView(doc.id);else{if(doc)await delDoc(doc);home()}
 }
 
 // ---------------- Document view ----------------
@@ -124,7 +172,7 @@ async function docView(id){
   const pages=(await Promise.all(doc.pageIds.map(getPage))).filter(Boolean);
   const grid=h('div',{class:'grid'});
   pages.forEach((p,i)=>grid.append(h('div',{class:'pg',onclick:()=>editor(doc.id,i)},h('img',{src:url(p.thumb),alt:''}),h('div',{class:'n'},i+1))));
-  const input=h('input',{type:'file',accept:'image/*',multiple:true,hidden:true,onchange:async e=>{const fs=[...e.target.files];if(fs.length)await importFiles(fs,doc)}});
+  const input=h('input',{type:'file',accept:'image/*,application/pdf,.pdf',multiple:true,hidden:true,onchange:async e=>{const fs=[...e.target.files];e.target.value='';if(fs.length)await importFiles(fs,doc)}});
   const v=h('div',{},
     h('div',{class:'bar'},h('button',{class:'ib',onclick:home},'‹'),
       h('button',{class:'title-btn',onclick:()=>rename(doc)},doc.name),
@@ -132,7 +180,8 @@ async function docView(id){
     h('div',{class:'scroll'},pages.length?grid:h('div',{class:'empty'},'No pages. Scan or import to add some.')),
     h('div',{class:'tools'},
       h('button',{class:'tool',onclick:()=>camera(doc.id,'doc')},h('b',{},'📷'),'Add scan'),
-      h('button',{class:'tool',onclick:()=>input.click()},h('b',{},'🖼'),'Import'),
+      h('button',{class:'tool',onclick:()=>input.click()},h('b',{},'📄'),'Import PDF'),
+      h('button',{class:'tool',onclick:()=>pages.length?organize(doc,pages):toast('No pages')},h('b',{},'☰'),'Organize'),
       h('button',{class:'tool',onclick:()=>pages.length?ocrDoc(doc,pages):toast('No pages')},h('b',{},'🔎'),'Text (OCR)'),
       h('button',{class:'tool',onclick:()=>pages.length?exportSheet(doc,pages):toast('No pages')},h('b',{},'⬆'),'Export PDF')),input);
   view(v);
@@ -146,10 +195,74 @@ function docMenu(doc,pages){
   const close=modal(h('div',{class:'menu'},h('h2',{},doc.name),
     h('button',{class:'btn',onclick:()=>{close();rename(doc)}},'Rename'),
     h('button',{class:'btn',onclick:()=>{close();pages.length?exportSheet(doc,pages):toast('No pages')}},'Export / share'),
+    h('button',{class:'btn',onclick:()=>{close();pages.length?organize(doc,pages):toast('No pages')}},'Organize pages'),
+    h('button',{class:'btn',onclick:()=>{close();mergeSheet(doc)}},'Merge other documents into this one'),
     h('button',{class:'btn dan',onclick:()=>{close();confirmSheet(`Delete “${doc.name}” and all its pages?`,async()=>{await delDoc(doc);home()})}},'Delete document')));
 }
 function confirmSheet(msg,fn){
   const close=modal([h('h2',{},msg),h('div',{class:'row'},h('button',{class:'btn',onclick:()=>close()},'Cancel'),h('button',{class:'btn pri',onclick:async()=>{close();await fn()}},'Yes'))]);
+}
+
+
+// ---------------- Organize pages / merge ----------------
+async function organize(doc,pages){
+  let order=pages.map(p=>p);let sel=new Set();let changed=false;
+  const grid=h('div',{class:'grid'});
+  const info=h('h1',{},'Organize');
+  function draw(){
+    grid.innerHTML='';
+    order.forEach((p,i)=>grid.append(h('div',{class:'pg'+(sel.has(p.id)?' sel':''),style:sel.has(p.id)?'outline:3px solid #fbbf24':'',onclick:()=>{sel.has(p.id)?sel.delete(p.id):sel.add(p.id);draw()}},h('img',{src:url(p.thumb),alt:''}),h('div',{class:'n'},i+1))));
+    info.textContent=sel.size?`${sel.size} selected`:'Tap pages to select';
+    for(const b of btns)b.disabled=!sel.size;
+  }
+  const move=d=>{
+    const idxs=order.map((p,i)=>sel.has(p.id)?i:-1).filter(i=>i>=0);
+    if(d<0){if(idxs[0]===0)return;for(const i of idxs){[order[i-1],order[i]]=[order[i],order[i-1]]}}
+    else{if(idxs[idxs.length-1]===order.length-1)return;for(const i of idxs.slice().reverse()){[order[i+1],order[i]]=[order[i],order[i+1]]}}
+    changed=true;draw();
+  };
+  const rotate=async()=>{
+    busy(v,'Rotating…');
+    for(const p of order)if(sel.has(p.id)){p.rot=(p.rot+90)%360;p.ann=null;await commitPage(p)}
+    changed=true;busy(v,'');draw();
+  };
+  const del=()=>confirmSheet(`Delete ${sel.size} page${sel.size===1?'':'s'}?`,async()=>{
+    for(const p of order)if(sel.has(p.id))await delPage(p.id);
+    order=order.filter(p=>!sel.has(p.id));sel.clear();changed=true;draw();
+  });
+  const dup=async()=>{
+    busy(v,'Duplicating…');const out=[];
+    for(const p of order){out.push(p);if(sel.has(p.id)){const c={...p,id:uid()};await putPage(c);out.push(c)}}
+    order=out;sel.clear();changed=true;busy(v,'');draw();
+  };
+  const save=async()=>{
+    doc.pageIds=order.map(p=>p.id);
+    if(order.length)doc.thumb=order[0].thumb;else doc.thumb=null;
+    doc.ocr=undefined;await putDoc(doc);
+  };
+  const tb=(ic,l,fn)=>{const b=h('button',{class:'tool',onclick:fn},h('b',{},ic),l);btns.push(b);return b};
+  const btns=[];
+  const v=h('div',{},
+    h('div',{class:'bar'},h('button',{class:'ib',onclick:async()=>{if(changed)await save();docView(doc.id)}},'‹'),info,
+      h('button',{class:'btn',onclick:()=>{sel=sel.size===order.length?new Set():new Set(order.map(p=>p.id));draw()}},'All')),
+    h('div',{class:'scroll'},grid),
+    h('div',{class:'tools'},tb('◀','Earlier',()=>move(-1)),tb('▶','Later',()=>move(1)),tb('⟳','Rotate',rotate),tb('⧉','Duplicate',dup),tb('🗑','Delete',del)));
+  view(v);draw();
+}
+async function mergeSheet(doc){
+  const all=(await getDocs()).filter(d=>d.id!==doc.id&&d.pageIds.length);
+  if(!all.length){toast('No other documents to merge');return}
+  const chosen=[];const rows=all.map(d=>{
+    const cb=h('input',{type:'checkbox',onchange:()=>{const i=chosen.indexOf(d.id);if(cb.checked&&i<0)chosen.push(d.id);if(!cb.checked&&i>=0)chosen.splice(i,1);note.textContent=chosen.length?`Order: ${chosen.map(id=>all.find(x=>x.id===id).name).join(' → ')}`:''}});
+    return h('label',{style:'display:flex;gap:10px;align-items:center;padding:6px 0'},cb,`${d.name} (${d.pageIds.length}p)`);
+  });
+  const note=h('div',{style:'color:var(--mut);font-size:13px'});
+  const close=modal([h('h2',{},'Merge into “'+doc.name+'”'),h('div',{style:'font-size:13px;color:var(--mut)'},'Pick documents in the order you want. Their pages are copied to the end of this one. The originals stay.'),h('div',{style:'max-height:40vh;overflow:auto'},rows),note,
+    h('div',{class:'row'},h('button',{class:'btn',onclick:()=>close()},'Cancel'),h('button',{class:'btn pri',onclick:async()=>{
+      if(!chosen.length)return;close();const v=$('.view.cur');busy(v,'Merging…');
+      for(const id of chosen){const d=all.find(x=>x.id===id);for(const pid of d.pageIds){const p=await getPage(pid);if(!p)continue;const c={...p,id:uid()};await putPage(c);doc.pageIds.push(c.id)}}
+      await refreshDocThumb(doc);await putDoc(doc);busy(v,'');docView(doc.id);toast('Merged');
+    }},'Merge'))]);
 }
 
 // ---------------- Camera ----------------
